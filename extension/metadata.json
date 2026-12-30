@@ -1,0 +1,7 @@
+{
+  "uuid": "livebg@rickytrevor",
+  "name": "livebg overview",
+  "description": "Keeps the livebg wallpaper alive in the overview and in workspace switch animations.",
+  "shell-version": ["50", "51"],
+  "version-name": "1"
+}
