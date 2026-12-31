@@ -9,6 +9,11 @@
  *
  * There is one thread per monitor, because eglSwapBuffers() blocks on each
  * monitor's own refresh rate.
+ *
+ * The compositor tells nobody that a window is covered, it just stops asking it
+ * for frames. A maximized window leaves the wallpaper behind the top bar
+ * uncovered, so for shaders a second, transparent window the size of the work
+ * area finds out whether there is anything to see: the probe.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -40,6 +45,8 @@
  * callbacks, i.e. the wallpaper is completely covered. */
 #define HIDDEN_SWAP_S 0.25
 #define FAST_SWAPS_TO_SHOW 4
+#define PROBE_RETRY 5 /* covered swaps, a second each, before trying a new probe */
+#define PROBE_S 0.25 /* how often to look whether we got covered */
 
 enum fit { FIT_COVER, FIT_CONTAIN, FIT_STRETCH };
 
@@ -53,15 +60,20 @@ struct output {
     pthread_t thread;
     GLuint prog;
     atomic_bool hidden;
+
+    _Atomic Window probe; /* 0: watch our own swaps instead */
+    EGLSurface probe_surface;
+    EGLContext probe_ctx;
+    pthread_t probe_thread;
 };
 
 static struct {
     Display *x;
     EGLDisplay egl;
-    EGLConfig config;
+    EGLConfig config, probe_config;
     EGLContext root_ctx;
-    XVisualInfo *visual;
-    Colormap colormap;
+    XVisualInfo *visual, *probe_visual; /* the latter has alpha, may be NULL */
+    Colormap colormap, probe_colormap;
 
     struct output out[MAX_OUTPUTS];
     int n_out;
@@ -108,40 +120,71 @@ static void set_card(Window w, const char *prop, unsigned long v)
                     (unsigned char *)&v, 1);
 }
 
-static void create_window(struct output *o)
+static void set_size(Window w, XRectangle r)
+{
+    XSizeHints size = { .flags = USPosition | USSize | PMinSize | PMaxSize,
+                        .x = r.x, .y = r.y, .width = r.width, .height = r.height,
+                        .min_width = r.width, .max_width = r.width,
+                        .min_height = r.height, .max_height = r.height };
+    XSetWMNormalHints(g.x, w, &size);
+}
+
+static Window create_window(XRectangle r, XVisualInfo *visual, Colormap colormap,
+                            char *class, Window below)
 {
     XSetWindowAttributes a = {
-        .colormap = g.colormap, .background_pixel = 0, .border_pixel = 0,
+        .colormap = colormap, .background_pixel = 0, .border_pixel = 0,
     };
-    o->win = XCreateWindow(g.x, DefaultRootWindow(g.x), o->x, o->y, o->w, o->h, 0,
-                           g.visual->depth, InputOutput, g.visual->visual,
-                           CWColormap | CWBackPixel | CWBorderPixel, &a);
+    Window win = XCreateWindow(g.x, DefaultRootWindow(g.x), r.x, r.y, r.width, r.height, 0,
+                               visual->depth, InputOutput, visual->visual,
+                               CWColormap | CWBackPixel | CWBorderPixel, &a);
 
-    XStoreName(g.x, o->win, "livebg");
-    XClassHint cls = { "livebg", "livebg" };
-    XSetClassHint(g.x, o->win, &cls);
+    XStoreName(g.x, win, class);
+    XClassHint cls = { class, class };
+    XSetClassHint(g.x, win, &cls);
 
     Atom type = atom("_NET_WM_WINDOW_TYPE_DESKTOP");
-    set_atoms(o->win, "_NET_WM_WINDOW_TYPE", &type, 1);
+    set_atoms(win, "_NET_WM_WINDOW_TYPE", &type, 1);
     Atom state[] = { atom("_NET_WM_STATE_BELOW"), atom("_NET_WM_STATE_STICKY"),
                      atom("_NET_WM_STATE_SKIP_TASKBAR"), atom("_NET_WM_STATE_SKIP_PAGER") };
-    set_atoms(o->win, "_NET_WM_STATE", state, 4);
-    set_card(o->win, "_NET_WM_DESKTOP", 0xFFFFFFFF); /* all workspaces */
-    set_card(o->win, "_NET_WM_PID", getpid());
+    set_atoms(win, "_NET_WM_STATE", state, 4);
+    set_card(win, "_NET_WM_DESKTOP", 0xFFFFFFFF); /* all workspaces */
+    set_card(win, "_NET_WM_PID", getpid());
 
-    XSizeHints size = { .flags = USPosition | USSize | PMinSize | PMaxSize,
-                        .x = o->x, .y = o->y, .width = o->w, .height = o->h,
-                        .min_width = o->w, .max_width = o->w,
-                        .min_height = o->h, .max_height = o->h };
-    XSetWMNormalHints(g.x, o->win, &size);
+    set_size(win, r);
+    if (below) XSetTransientForHint(g.x, win, below); /* always stacked above it */
     XWMHints hints = { .flags = InputHint, .input = False }; /* never focus */
-    XSetWMHints(g.x, o->win, &hints);
+    XSetWMHints(g.x, win, &hints);
 
     XserverRegion empty = XFixesCreateRegion(g.x, NULL, 0);
-    XFixesSetWindowShapeRegion(g.x, o->win, ShapeInput, 0, 0, empty);
+    XFixesSetWindowShapeRegion(g.x, win, ShapeInput, 0, 0, empty);
     XFixesDestroyRegion(g.x, empty);
 
-    XMapWindow(g.x, o->win);
+    XMapWindow(g.x, win);
+    return win;
+}
+
+/* The part of this monitor that windows can use, i.e. without the top bar.
+ * False if the window manager does not say (only Mutter does). */
+static bool work_area(const struct output *o, XRectangle *r)
+{
+    Atom type;
+    int format;
+    unsigned long n = 0, left;
+    unsigned char *data = NULL;
+    *r = (XRectangle){ o->x, o->y, o->w, o->h };
+    if (XGetWindowProperty(g.x, DefaultRootWindow(g.x), atom("_GTK_WORKAREAS_D0"), 0,
+                           4 * 64, False, XA_CARDINAL, &type, &format, &n, &left, &data))
+        return false;
+    if (format != 32) n = 0;
+    for (unsigned long i = 0; i + 4 <= n; i += 4) { /* x, y, width, height */
+        long *a = (long *)data + i;
+        if (a[2] > 0 && a[3] > 0 && a[0] >= o->x && a[1] >= o->y &&
+            a[0] + a[2] <= o->x + o->w && a[1] + a[3] <= o->y + o->h)
+            *r = (XRectangle){ a[0], a[1], a[2], a[3] };
+    }
+    if (data) XFree(data);
+    return n >= 4;
 }
 
 /* Fills out[], returns how many. */
@@ -281,17 +324,20 @@ static void init_egl(void)
     EGLint n = 0;
     eglChooseConfig(g.egl, want, cfg, 128, &n);
     /* Want an opaque 24-bit visual: a 32-bit one would get alpha-blended. */
-    for (int i = 0; i < n && !g.visual; i++) {
+    for (int i = 0; i < n && !(g.visual && g.probe_visual); i++) {
         EGLint id = 0;
         eglGetConfigAttrib(g.egl, cfg[i], EGL_NATIVE_VISUAL_ID, &id);
         XVisualInfo t = { .visualid = (VisualID)id };
         int c = 0;
         XVisualInfo *vi = XGetVisualInfo(g.x, VisualIDMask, &t, &c);
-        if (vi && vi->depth == 24) { g.visual = vi; g.config = cfg[i]; }
+        if (vi && vi->depth == 24 && !g.visual) { g.visual = vi; g.config = cfg[i]; }
+        else if (vi && vi->depth == 32 && !g.probe_visual) { g.probe_visual = vi; g.probe_config = cfg[i]; }
         else if (vi) XFree(vi);
     }
     if (!g.visual) die("no usable EGL config");
     g.colormap = XCreateColormap(g.x, DefaultRootWindow(g.x), g.visual->visual, AllocNone);
+    if (g.probe_visual)
+        g.probe_colormap = XCreateColormap(g.x, DefaultRootWindow(g.x), g.probe_visual->visual, AllocNone);
     g.root_ctx = eglCreateContext(g.egl, g.config, EGL_NO_CONTEXT, ctx_attribs);
     if (!g.root_ctx) die("cannot create an OpenGL 3.3 context");
 }
@@ -344,6 +390,83 @@ static void draw_texture(struct livebg_output *pub, GLuint tex, double aspect)
     glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 
+/* Judges by how long a swap took. */
+static void update_hidden(struct output *o, double took, int *fast)
+{
+    if (took > HIDDEN_SWAP_S) {
+        *fast = 0;
+        if (!o->hidden) vlog("%s: covered", o->name);
+        o->hidden = true;
+    } else if (o->hidden && ++*fast >= FAST_SWAPS_TO_SHOW) {
+        vlog("%s: visible", o->name);
+        o->hidden = false;
+    }
+}
+
+static void open_probe(struct output *o, XRectangle area)
+{
+    Window win = create_window(area, g.probe_visual, g.probe_colormap, "livebg-probe", o->win);
+    o->probe = win;
+    o->probe_surface = eglCreatePlatformWindowSurface(g.egl, g.probe_config, &win, NULL);
+}
+
+static void *probe_thread(void *arg)
+{
+    struct output *o = arg;
+    int fast = 0, slow = 0;
+    eglBindAPI(EGL_OPENGL_API);
+    if (!eglMakeCurrent(g.egl, o->probe_surface, o->probe_surface, o->probe_ctx))
+        die("eglMakeCurrent failed on %s", o->name);
+    eglSwapInterval(g.egl, 1);
+    glClearColor(0, 0, 0, 0);
+    while (running) {
+        glClear(GL_COLOR_BUFFER_BIT);
+        double before = now();
+        eglSwapBuffers(g.egl, o->probe_surface);
+        double took = now() - before;
+        update_hidden(o, took, &fast);
+        /* Rarely Mutter never sends a new window any frames, which looks just
+         * like being covered. If it is, nobody sees us trying another one. */
+        slow = took > HIDDEN_SWAP_S ? slow + 1 : 0;
+        XRectangle area;
+        if (slow == PROBE_RETRY && work_area(o, &area)) {
+            Window old = o->probe;
+            EGLSurface old_surface = o->probe_surface;
+            slow = 0;
+            open_probe(o, area);
+            if (!eglMakeCurrent(g.egl, o->probe_surface, o->probe_surface, o->probe_ctx))
+                die("eglMakeCurrent failed on %s", o->name);
+            eglSwapInterval(g.egl, 1);
+            eglDestroySurface(g.egl, old_surface);
+            XDestroyWindow(g.x, old);
+            XFlush(g.x);
+        }
+        if (!o->hidden) usleep(PROBE_S * 1e6);
+        else if (fast) usleep(10000);
+    }
+    eglMakeCurrent(g.egl, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+    return NULL;
+}
+
+/* A covered window has to keep swapping, see below. This saves the last frame, so
+ * that does not take a new one. */
+static void copy_frame(struct output *o, GLuint *fbo, bool save)
+{
+    if (!*fbo) {
+        GLuint rb;
+        glGenFramebuffers(1, fbo);
+        glGenRenderbuffers(1, &rb);
+        glBindRenderbuffer(GL_RENDERBUFFER, rb);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, o->w, o->h);
+        glBindFramebuffer(GL_FRAMEBUFFER, *fbo);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, save ? 0 : *fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, save ? *fbo : 0);
+    glBlitFramebuffer(0, 0, o->w, o->h, 0, 0, o->w, o->h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
 static void *render_thread(void *arg)
 {
     struct output *o = arg;
@@ -364,6 +487,8 @@ static void *render_thread(void *arg)
     }
 
     int fast = 0, frames = 0;
+    GLuint saved = 0;
+    bool have_saved = false;
     double last = now(), log_from = last;
 
     while (running) {
@@ -371,26 +496,29 @@ static void *render_thread(void *arg)
         double start = now();
         if (!hidden || g.always_play) o->pub.time += start - last;
         last = start;
+        /* A plugin without wait() makes a new picture every time, so do not
+         * even ask while nobody can see it. */
+        bool idle = hidden && !p->wait && !g.always_play;
         /* While hidden keep swapping the old frame: that is how we notice
          * we have become visible again. */
         if (p->wait && !p->wait(&o->pub, hidden ? 0.05 : 0.5) && !hidden) continue;
         glClear(GL_COLOR_BUFFER_BIT);
-        if (p->draw) p->draw(&o->pub);
+        if (idle && have_saved) copy_frame(o, &saved, false);
+        else {
+            if (p->draw) p->draw(&o->pub);
+            frames++;
+            if (idle) copy_frame(o, &saved, true);
+        }
+        have_saved = idle;
 
         double before = now();
         eglSwapBuffers(g.egl, o->surface);
         double after = now();
-        frames++;
         g.shown = true;
-
-        if (after - before > HIDDEN_SWAP_S) {
-            fast = 0;
-            if (!hidden) vlog("%s: covered", o->name);
-            o->hidden = true;
-        } else if (hidden && ++fast >= FAST_SWAPS_TO_SHOW) {
-            vlog("%s: visible", o->name);
-            o->hidden = false;
-        }
+        if (!o->probe) update_hidden(o, after - before, &fast);
+        /* The probe tells us when to go on. Still show the old frame now and
+         * then: the compositor only works out what is covered when it paints. */
+        for (int i = 0; idle && o->probe && o->hidden && running && i < 20; i++) usleep(50000);
         if (p->fps) { /* the plugin leaves the pace to us */
             double left = (hidden ? 0.05 : 1 / g.fps) - (after - start);
             if (left > 0) usleep(left * 1e6);
@@ -596,15 +724,23 @@ int main(int argc, char **argv)
     int rr_event, rr_error;
     XRRQueryExtension(g.x, &rr_event, &rr_error);
     XRRSelectInput(g.x, DefaultRootWindow(g.x), RRScreenChangeNotifyMask);
+    XSelectInput(g.x, DefaultRootWindow(g.x), PropertyChangeMask); /* for the work area */
 
     for (int i = 0; i < g.n_out; i++) {
         struct output *o = &g.out[i];
         o->pub.width = o->w;
         o->pub.height = o->h;
-        create_window(o);
+        o->win = create_window((XRectangle){ o->x, o->y, o->w, o->h }, g.visual, g.colormap,
+                               "livebg", None);
         o->surface = eglCreatePlatformWindowSurface(g.egl, g.config, &o->win, NULL);
         o->ctx = eglCreateContext(g.egl, g.config, g.root_ctx, ctx_attribs);
         if (!o->surface || !o->ctx) die("EGL setup failed on %s", o->name);
+
+        XRectangle area;
+        if (g.plugin->wait || g.always_play || !g.probe_visual || !work_area(o, &area)) continue;
+        open_probe(o, area);
+        o->probe_ctx = eglCreateContext(g.egl, g.probe_config, EGL_NO_CONTEXT, ctx_attribs);
+        if (!o->probe_surface || !o->probe_ctx) die("EGL setup failed on %s", o->name);
     }
     XFlush(g.x);
 
@@ -616,8 +752,11 @@ int main(int argc, char **argv)
         if (!kwin->start(&lb)) kwin = NULL;
     }
 
-    for (int i = 0; i < g.n_out; i++)
-        pthread_create(&g.out[i].thread, NULL, render_thread, &g.out[i]);
+    for (int i = 0; i < g.n_out; i++) {
+        struct output *o = &g.out[i];
+        pthread_create(&o->thread, NULL, render_thread, o);
+        if (o->probe) pthread_create(&o->probe_thread, NULL, probe_thread, o);
+    }
 
     bool paused = false, saved = false;
     int status = -1;
@@ -632,6 +771,14 @@ int main(int argc, char **argv)
                 XRRUpdateConfiguration(&e);
                 restart_at = now() + 1; /* debounce hotplug storms */
             }
+            if (e.type == PropertyNotify && e.xproperty.atom == atom("_GTK_WORKAREAS_D0"))
+                for (int i = 0; i < g.n_out; i++) {
+                    XRectangle r;
+                    if (!g.out[i].probe || !work_area(&g.out[i], &r)) continue;
+                    set_size(g.out[i].probe, r);
+                    XMoveResizeWindow(g.x, g.out[i].probe, r.x, r.y, r.width, r.height);
+                    XFlush(g.x);
+                }
         }
         if (restart_at && now() > restart_at) {
             restart_at = 0;
@@ -661,7 +808,10 @@ int main(int argc, char **argv)
 
     if (kwin) kwin->stop();
     running = false;
-    for (int i = 0; i < g.n_out; i++) pthread_join(g.out[i].thread, NULL);
+    for (int i = 0; i < g.n_out; i++) {
+        pthread_join(g.out[i].thread, NULL);
+        if (g.out[i].probe) pthread_join(g.out[i].probe_thread, NULL);
+    }
     if (g.plugin->stop) g.plugin->stop();
     return got_signal ? 0 : status; /* the X server and kernel clean up the rest */
 }

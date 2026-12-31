@@ -75,7 +75,7 @@ class LivebgRoundedClip extends Shell.GLSLEffect {
 
 export default class LivebgExtension extends Extension {
     enable() {
-        this._hosts = new Map(); // background actor -> {monitor, clone}
+        this._hosts = new Map(); // background actor -> {monitor, clone, probe}
         this._injections = new InjectionManager();
 
         const ext = this;
@@ -101,6 +101,7 @@ export default class LivebgExtension extends Extension {
         for (const [actor, host] of this._hosts) {
             actor.disconnectObject(this);
             host.clone?.destroy();
+            host.probe?.destroy();
         }
         this._hosts = null;
     }
@@ -108,7 +109,7 @@ export default class LivebgExtension extends Extension {
     _isLivebg(actor) {
         const win = actor.meta_window;
         return win?.window_type === Meta.WindowType.DESKTOP &&
-            win.get_wm_class() === 'livebg';
+            ['livebg', 'livebg-probe'].includes(win.get_wm_class());
     }
 
     _windowMapped(actor) {
@@ -119,7 +120,7 @@ export default class LivebgExtension extends Extension {
     }
 
     _addHost(actor, monitor) {
-        const host = {monitor, clone: null};
+        const host = {monitor, clone: null, probe: null};
         this._hosts.set(actor, host);
         actor.connectObject('destroy', () => this._hosts.delete(actor), this);
         this._sync(actor, host);
@@ -131,19 +132,30 @@ export default class LivebgExtension extends Extension {
     }
 
     _sync(actor, host, dying = null) {
-        const source = global.get_window_actors().find(a => a !== dying &&
-            this._isLivebg(a) && a.meta_window.get_monitor() === host.monitor);
-        if (host.clone && host.clone.source === source)
+        const find = name => global.get_window_actors().find(a => a !== dying &&
+            this._isLivebg(a) && a.meta_window.get_wm_class() === name &&
+            a.meta_window.get_monitor() === host.monitor);
+
+        this._setClone(actor, host, 'clone', find('livebg'),
+            clone => clone.add_effect(new RoundedClip(actor.content, host.monitor)));
+        // livebg stops drawing when its probe window cannot be seen. A clone,
+        // even an invisible one, makes the probe count as visible here.
+        this._setClone(actor, host, 'probe', find('livebg-probe'),
+            clone => (clone.opacity = 0));
+    }
+
+    _setClone(actor, host, key, source, setup) {
+        if (host[key] && host[key].source === source)
             return;
-        host.clone?.destroy();
-        host.clone = null;
+        host[key]?.destroy();
+        host[key] = null;
         if (!source)
             return;
 
-        host.clone = new PassiveClone({source, x_expand: true, y_expand: true});
-        host.clone.add_effect(new RoundedClip(actor.content, host.monitor));
+        host[key] = new PassiveClone({source, x_expand: true, y_expand: true});
+        setup(host[key]);
         if (!(actor.layout_manager instanceof Clutter.BinLayout))
             actor.layout_manager = new Clutter.BinLayout();
-        actor.add_child(host.clone);
+        actor.add_child(host[key]);
     }
 }
